@@ -1,0 +1,26 @@
+# dependencies
+/node_modules
+/.pnp
+.pnp.*
+
+# next.js
+/.next/
+/out/
+
+# misc
+.DS_Store
+*.pem
+*.tmp*
+tsconfig.tsbuildinfo
+next-env.d.ts
+
+# local env files
+.env*.local
+.env
+
+# editors / agent metadata
+.vscode/
+.claude/
+
+# sqlite journal files
+*.db-journal

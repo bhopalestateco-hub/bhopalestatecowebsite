@@ -1,0 +1,152 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+model Property {
+  id               String   @id @default(cuid())
+  title            String
+  category         String
+  subcategory      String?
+  description      String?
+  status           String   @default("Available")
+  ownershipType    String?
+  source           String?
+  registrationDate DateTime @default(now())
+
+  // Location
+  state          String?
+  district       String?
+  city           String?
+  locality       String?
+  village        String?
+  address        String?
+  pinCode        String?
+  lat            Float?
+  lng            Float?
+  googleMapsLink String?
+
+  // Financial
+  askingPrice   Float?
+  expectedPrice Float?
+  pricePerAcre  Float?
+  pricePerSqFt  Float?
+  monthlyRent   Float?
+  rentalYield   Float?
+  negotiable    Boolean @default(false)
+  brokeragePct  Float?
+
+  // Land/Building Info
+  totalLandArea  Float?
+  landAreaUnit   String?
+  plotDimensions String?
+  builtUpArea    Float?
+  carpetArea     Float?
+  roadFrontage   Float?
+  roadWidth      Float?
+  powerAvailable Boolean @default(false)
+  waterAvailable Boolean @default(false)
+
+  // Legal/Compliance
+  isVerified    Boolean @default(false)
+  landUse       String?
+  isDiversified Boolean @default(false)
+
+  // Contacts
+  ownerName  String?
+  ownerPhone String?
+
+  // Relationships
+  brokerId String?
+  broker   Broker? @relation(fields: [brokerId], references: [id], onDelete: SetNull)
+  deals    Deal[]
+  matches  Match[]
+}
+
+model Buyer {
+  id        String   @id @default(cuid())
+  name      String
+  company   String?
+  phone     String?
+  email     String?
+  industry  String?
+  type      String?  @default("Individual")
+  status    String   @default("Active")
+  priority  String   @default("Medium")
+  createdAt DateTime @default(now())
+
+  requirements Requirement[]
+  deals        Deal[]
+  matches      Match[]
+}
+
+model Requirement {
+  id        String  @id @default(cuid())
+  buyerId   String
+  buyer     Buyer   @relation(fields: [buyerId], references: [id], onDelete: Cascade)
+  category  String
+  minBudget Float?
+  maxBudget Float?
+  minArea   Float?
+  maxArea   Float?
+  locations String?
+  status    String  @default("Active")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Broker {
+  id             String  @id @default(cuid())
+  name           String
+  phone          String?
+  email          String?
+  company        String?
+  specialization String?
+
+  properties Property[]
+}
+
+model Deal {
+  id           String    @id @default(cuid())
+  propertyId   String
+  property     Property  @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  buyerId      String
+  buyer        Buyer     @relation(fields: [buyerId], references: [id], onDelete: Cascade)
+  stage        String    @default("New Inquiry")
+  value        Float?
+  expectedComm Float?
+  actualComm   Float?
+  closingDate  DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Match {
+  id         String   @id @default(cuid())
+  propertyId String
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  buyerId    String
+  buyer      Buyer    @relation(fields: [buyerId], references: [id], onDelete: Cascade)
+  score      Int
+  status     String   @default("Pending")
+  updatedAt  DateTime @default(now()) @updatedAt
+
+  @@unique([propertyId, buyerId])
+}
+
+model Meeting {
+  id        String   @id @default(cuid())
+  title     String
+  date      DateTime
+  location  String?
+  notes     String?
+  status    String   @default("Scheduled")
+
+  createdAt DateTime @default(now())
+}
