@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import { BHOPAL_CENTER, CATEGORY_COLORS, formatINRCompact } from "@/lib/format";
 
+export type MapBaseLayer = "street" | "light" | "satellite";
+
 export interface MapProperty {
   id: string;
   title: string;
@@ -21,14 +23,23 @@ interface MapComponentProps {
   properties: MapProperty[];
   isAddingMode?: boolean;
   selectedLocation?: { lat: number; lng: number } | null;
+  selectedPropertyId?: string | null;
+  baseLayer?: MapBaseLayer;
   heightClass?: string;
+  enablePopup?: boolean;
+  resetSignal?: number;
   onMapClick?: (lat: number, lng: number) => void;
   onMarkerClick?: (property: MapProperty) => void;
 }
 
+interface LeafletTileLayer {
+  addTo: (m: LeafletMap) => LeafletTileLayer;
+  remove: () => void;
+}
+
 interface LeafletInstance {
   map: (el: HTMLElement, opts?: Record<string, unknown>) => LeafletMap;
-  tileLayer: (url: string, opts?: Record<string, unknown>) => { addTo: (m: LeafletMap) => unknown };
+  tileLayer: (url: string, opts?: Record<string, unknown>) => LeafletTileLayer;
   circleMarker: (
     latlng: [number, number],
     opts?: Record<string, unknown>
@@ -38,8 +49,12 @@ interface LeafletInstance {
 }
 
 interface LeafletMap {
-  setView: (latlng: [number, number], zoom: number) => LeafletMap;
+  setView: (latlng: [number, number], zoom: number, opts?: Record<string, unknown>) => LeafletMap;
+  flyTo: (latlng: [number, number], zoom: number, opts?: Record<string, unknown>) => LeafletMap;
+  panTo: (latlng: [number, number], opts?: Record<string, unknown>) => LeafletMap;
   fitBounds: (bounds: unknown, opts?: Record<string, unknown>) => void;
+  getZoom: () => number;
+  invalidateSize: (animate?: boolean) => void;
   on: (event: string, cb: (e: { latlng: { lat: number; lng: number } }) => void) => void;
   off: (event: string) => void;
   remove: () => void;
@@ -48,7 +63,9 @@ interface LeafletMap {
 
 interface LeafletMarker {
   bindPopup: (html: string, opts?: Record<string, unknown>) => LeafletMarker;
-  on: (event: string, cb: () => void) => LeafletMarker;
+  openPopup: () => LeafletMarker;
+  bringToFront: () => LeafletMarker;
+  on: (event: string, cb: (e?: { originalEvent?: Event }) => void) => LeafletMarker;
   addTo: (target: LeafletLayerGroup | LeafletMap) => LeafletMarker;
 }
 
@@ -63,78 +80,157 @@ declare global {
   }
 }
 
+const TILE_LAYERS: Record<MapBaseLayer, { url: string; attribution: string; maxZoom: number; subdomains?: string }> = {
+  street: {
+    url: "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+    attribution: "&copy; OpenStreetMap contributors",
+    maxZoom: 19,
+  },
+  light: {
+    url: "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png",
+    attribution: "&copy; OpenStreetMap &copy; CARTO",
+    maxZoom: 19,
+    subdomains: "abcd",
+  },
+  satellite: {
+    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    attribution: "Tiles &copy; Esri",
+    maxZoom: 19,
+  },
+};
+
+const LEAFLET_CDNS = [
+  {
+    css: "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css",
+    js: "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js",
+  },
+  {
+    css: "https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css",
+    js: "https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js",
+  },
+];
+
 let leafletLoaderPromise: Promise<LeafletInstance> | null = null;
 
-function loadLeafletFromCDN(): Promise<LeafletInstance> {
+function loadStylesheet(href: string): Promise<void> {
+  return new Promise((resolve) => {
+    const id = "leaflet-cdn-css";
+    const existing = document.getElementById(id) as HTMLLinkElement | null;
+    if (existing && existing.sheet) {
+      resolve();
+      return;
+    }
+    if (existing) {
+      existing.addEventListener("load", () => resolve(), { once: true });
+      existing.addEventListener("error", () => resolve(), { once: true });
+      return;
+    }
+    const link = document.createElement("link");
+    link.id = id;
+    link.rel = "stylesheet";
+    link.href = href;
+    link.crossOrigin = "";
+    link.onload = () => resolve();
+    link.onerror = () => resolve();
+    document.head.appendChild(link);
+  });
+}
+
+function loadScript(src: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (window.L) {
+      resolve();
+      return;
+    }
+    const id = "leaflet-cdn-js";
+    const existing = document.getElementById(id) as HTMLScriptElement | null;
+    if (existing) {
+      existing.addEventListener("load", () => resolve(), { once: true });
+      existing.addEventListener("error", () => reject(new Error("Script failed")), { once: true });
+      return;
+    }
+    const script = document.createElement("script");
+    script.id = id;
+    script.src = src;
+    script.crossOrigin = "";
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      script.remove();
+      reject(new Error("Script failed"));
+    };
+    document.head.appendChild(script);
+  });
+}
+
+function loadLeaflet(): Promise<LeafletInstance> {
   if (typeof window === "undefined") return Promise.reject(new Error("SSR"));
   if (window.L) return Promise.resolve(window.L);
   if (leafletLoaderPromise) return leafletLoaderPromise;
 
-  leafletLoaderPromise = new Promise<LeafletInstance>((resolve, reject) => {
-    const cssId = "leaflet-cdn-css";
-    if (!document.getElementById(cssId)) {
-      const link = document.createElement("link");
-      link.id = cssId;
-      link.rel = "stylesheet";
-      link.href = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
-      link.crossOrigin = "";
-      document.head.appendChild(link);
+  leafletLoaderPromise = (async () => {
+    for (const cdn of LEAFLET_CDNS) {
+      try {
+        await Promise.all([loadStylesheet(cdn.css), loadScript(cdn.js)]);
+        if (window.L) return window.L;
+      } catch {
+        // Try next CDN
+      }
     }
-
-    const existing = document.getElementById("leaflet-cdn-js") as HTMLScriptElement | null;
-    if (existing) {
-      existing.addEventListener("load", () =>
-        window.L ? resolve(window.L) : reject(new Error("Leaflet failed to initialize"))
-      );
-      existing.addEventListener("error", () => reject(new Error("Failed to load Leaflet")));
-      return;
-    }
-
-    const script = document.createElement("script");
-    script.id = "leaflet-cdn-js";
-    script.src = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
-    script.crossOrigin = "";
-    script.async = true;
-    script.onload = () => {
-      if (window.L) resolve(window.L);
-      else reject(new Error("Leaflet object missing"));
-    };
-    script.onerror = () => {
-      leafletLoaderPromise = null;
-      reject(new Error("Map tiles library unreachable"));
-    };
-    document.head.appendChild(script);
-  });
+    leafletLoaderPromise = null;
+    throw new Error("Leaflet library unreachable");
+  })();
 
   return leafletLoaderPromise;
+}
+
+function escapeHtml(value: string | null | undefined): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 export default function MapComponent({
   properties,
   isAddingMode = false,
   selectedLocation = null,
+  selectedPropertyId = null,
+  baseLayer = "street",
   heightClass = "h-[560px]",
+  enablePopup = true,
+  resetSignal = 0,
   onMapClick,
   onMarkerClick,
 }: MapComponentProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<LeafletMap | null>(null);
+  const tileLayerRef = useRef<LeafletTileLayer | null>(null);
   const layerGroupRef = useRef<LeafletLayerGroup | null>(null);
+  const markersByIdRef = useRef<Map<string, LeafletMarker>>(new Map());
+  const hasFittedInitialBoundsRef = useRef(false);
+  const lastPropsKeyRef = useRef("");
+
   const [mapReady, setMapReady] = useState(false);
   const [loadError, setLoadError] = useState(false);
 
   const onMapClickRef = useRef(onMapClick);
   const onMarkerClickRef = useRef(onMarkerClick);
+  const isAddingModeRef = useRef(isAddingMode);
   useEffect(() => {
     onMapClickRef.current = onMapClick;
     onMarkerClickRef.current = onMarkerClick;
-  }, [onMapClick, onMarkerClick]);
+    isAddingModeRef.current = isAddingMode;
+  }, [onMapClick, onMarkerClick, isAddingMode]);
 
-  // Initialize Leaflet map once
+  // Initialize Leaflet map once (after BOTH CSS and JS finish loading)
   useEffect(() => {
     let cancelled = false;
+    let resizeObserver: ResizeObserver | null = null;
 
-    loadLeafletFromCDN()
+    loadLeaflet()
       .then((L) => {
         if (cancelled || !containerRef.current || mapRef.current) return;
 
@@ -144,9 +240,11 @@ export default function MapComponent({
           zoomControl: true,
         });
 
-        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-          attribution: "&copy; OpenStreetMap contributors",
-          maxZoom: 19,
+        const tileConfig = TILE_LAYERS[baseLayer] || TILE_LAYERS.street;
+        tileLayerRef.current = L.tileLayer(tileConfig.url, {
+          attribution: tileConfig.attribution,
+          maxZoom: tileConfig.maxZoom,
+          ...(tileConfig.subdomains ? { subdomains: tileConfig.subdomains } : {}),
         }).addTo(map);
 
         const group = L.layerGroup().addTo(map);
@@ -160,6 +258,17 @@ export default function MapComponent({
           );
         });
 
+        // Ensure Leaflet calculates exact container dimensions after layout/paint
+        requestAnimationFrame(() => map.invalidateSize(false));
+        setTimeout(() => map.invalidateSize(false), 250);
+
+        if (typeof ResizeObserver !== "undefined" && containerRef.current) {
+          resizeObserver = new ResizeObserver(() => {
+            map.invalidateSize(false);
+          });
+          resizeObserver.observe(containerRef.current);
+        }
+
         setMapReady(true);
       })
       .catch(() => {
@@ -168,60 +277,88 @@ export default function MapComponent({
 
     return () => {
       cancelled = true;
+      resizeObserver?.disconnect();
       if (mapRef.current) {
         mapRef.current.remove();
         mapRef.current = null;
+        tileLayerRef.current = null;
         layerGroupRef.current = null;
+        markersByIdRef.current.clear();
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Cursor style when adding
+  // Switch tile layer dynamically when baseLayer changes
   useEffect(() => {
-    if (mapRef.current) {
-      mapRef.current.getContainer().style.cursor = isAddingMode ? "crosshair" : "";
+    if (!mapReady || !mapRef.current || !window.L) return;
+    const L = window.L;
+    if (tileLayerRef.current) {
+      tileLayerRef.current.remove();
     }
-  }, [isAddingMode, mapReady]);
+    const cfg = TILE_LAYERS[baseLayer] || TILE_LAYERS.street;
+    tileLayerRef.current = L.tileLayer(cfg.url, {
+      attribution: cfg.attribution,
+      maxZoom: cfg.maxZoom,
+      ...(cfg.subdomains ? { subdomains: cfg.subdomains } : {}),
+    }).addTo(mapRef.current);
+  }, [baseLayer, mapReady]);
 
-  // Update markers
+  // Render markers and smartly fit bounds
   useEffect(() => {
     if (!mapReady || !mapRef.current || !layerGroupRef.current || !window.L) return;
     const L = window.L;
     const group = layerGroupRef.current;
     group.clearLayers();
+    markersByIdRef.current.clear();
 
     const boundsPoints: [number, number][] = [];
 
     for (const property of properties) {
       if (property.lat === null || property.lng === null) continue;
       const color = CATEGORY_COLORS[property.category] || "#0f4c81";
+      const isSelected = property.id === selectedPropertyId;
       boundsPoints.push([property.lat, property.lng]);
 
       const marker = L.circleMarker([property.lat, property.lng], {
-        radius: 10,
+        radius: isSelected ? 13 : 10,
         fillColor: color,
-        color: "#ffffff",
-        weight: 2.5,
+        color: isSelected ? "#0b192c" : "#ffffff",
+        weight: isSelected ? 3.5 : 2.5,
         opacity: 1,
-        fillOpacity: 0.92,
+        fillOpacity: isSelected ? 1 : 0.92,
       });
 
-      const popupHtml = `
-        <div style="min-width:200px;font-family:system-ui,sans-serif;">
-          <div style="font-size:11px;font-weight:700;color:${color};text-transform:uppercase;letter-spacing:.04em;">${property.category}</div>
-          <div style="font-size:14px;font-weight:700;color:#0f172a;margin:2px 0;">${property.title}</div>
-          <div style="font-size:12px;color:#475569;margin-bottom:6px;">${property.locality || property.city || "Bhopal"}</div>
-          <div style="font-size:14px;font-weight:700;color:#0f4c81;">${formatINRCompact(property.askingPrice)}</div>
-          ${property.totalLandArea ? `<div style="font-size:11px;color:#64748b;">Area: ${property.totalLandArea} ${property.landAreaUnit || "acres"}</div>` : ""}
-          <a href="/properties/${property.id}" style="display:inline-block;margin-top:8px;padding:4px 10px;background:#0f4c81;color:#fff;border-radius:6px;font-size:11px;font-weight:600;text-decoration:none;">View Property →</a>
-        </div>
-      `;
+      if (enablePopup && !isAddingMode) {
+        const popupHtml = `
+          <div style="min-width:210px;font-family:system-ui,sans-serif;">
+            <div style="font-size:10px;font-weight:700;color:${color};text-transform:uppercase;letter-spacing:.05em;">${escapeHtml(property.category)}</div>
+            <div style="font-size:14px;font-weight:700;color:#0f172a;margin:3px 0 2px;line-height:1.3;">${escapeHtml(property.title)}</div>
+            <div style="font-size:12px;color:#475569;margin-bottom:6px;">${escapeHtml(property.locality || property.city || "Bhopal")}</div>
+            <div style="font-size:15px;font-weight:700;color:#0f4c81;">${escapeHtml(formatINRCompact(property.askingPrice))}</div>
+            ${property.totalLandArea ? `<div style="font-size:11px;color:#64748b;margin-top:1px;">Area: ${escapeHtml(String(property.totalLandArea))} ${escapeHtml(property.landAreaUnit || "acres")}</div>` : ""}
+            <a href="/properties/${escapeHtml(property.id)}" style="display:inline-block;margin-top:8px;padding:5px 12px;background:#0f4c81;color:#fff;border-radius:6px;font-size:11px;font-weight:600;text-decoration:none;">View Property →</a>
+          </div>
+        `;
+        marker.bindPopup(popupHtml, { autoPanPadding: [40, 40] });
+      }
 
-      marker.bindPopup(popupHtml);
-      marker.on("click", () => {
+      marker.on("click", (e) => {
+        if (isAddingModeRef.current) {
+          // Let click bubble up to map click handler in pin mode
+          return;
+        }
+        if (e?.originalEvent) {
+          e.originalEvent.stopPropagation();
+        }
         onMarkerClickRef.current?.(property);
       });
+
       marker.addTo(group);
+      markersByIdRef.current.set(property.id, marker);
+      if (isSelected) {
+        marker.bringToFront();
+      }
     }
 
     if (selectedLocation) {
@@ -234,18 +371,71 @@ export default function MapComponent({
         fillOpacity: 1,
       })
         .bindPopup(
-          `<div style="font-size:12px;"><strong>Selected Pin</strong><br/>${selectedLocation.lat.toFixed(5)}, ${selectedLocation.lng.toFixed(5)}</div>`
+          `<div style="font-size:12px;font-family:system-ui,sans-serif;"><strong>Selected Location</strong><br/>${selectedLocation.lat.toFixed(5)}, ${selectedLocation.lng.toFixed(5)}</div>`
         )
         .addTo(group);
-      boundsPoints.push([selectedLocation.lat, selectedLocation.lng]);
     }
 
-    if (boundsPoints.length > 1) {
-      mapRef.current.fitBounds(L.latLngBounds(boundsPoints), { padding: [40, 40], maxZoom: 13 });
-    } else if (boundsPoints.length === 1) {
-      mapRef.current.setView(boundsPoints[0], 13);
+    const propsKey = properties
+      .filter((p) => p.lat !== null && p.lng !== null)
+      .map((p) => p.id)
+      .join(",");
+
+    if (propsKey !== lastPropsKeyRef.current) {
+      lastPropsKeyRef.current = propsKey;
+      if (boundsPoints.length > 1) {
+        mapRef.current.fitBounds(L.latLngBounds(boundsPoints), { padding: [45, 45], maxZoom: 13 });
+        hasFittedInitialBoundsRef.current = true;
+      } else if (boundsPoints.length === 1) {
+        mapRef.current.setView(boundsPoints[0], 13);
+        hasFittedInitialBoundsRef.current = true;
+      } else if (selectedLocation && !hasFittedInitialBoundsRef.current) {
+        mapRef.current.setView([selectedLocation.lat, selectedLocation.lng], 13);
+        hasFittedInitialBoundsRef.current = true;
+      }
+    } else if (selectedLocation) {
+      // Smoothly pan to updated pin without forcing zoom jumps
+      if (!hasFittedInitialBoundsRef.current) {
+        mapRef.current.setView([selectedLocation.lat, selectedLocation.lng], 13);
+        hasFittedInitialBoundsRef.current = true;
+      } else {
+        mapRef.current.panTo([selectedLocation.lat, selectedLocation.lng], { animate: true });
+      }
     }
-  }, [properties, selectedLocation, mapReady]);
+  }, [properties, selectedLocation, selectedPropertyId, enablePopup, isAddingMode, mapReady]);
+
+  // Fly to selected property when selected from the side list panel
+  useEffect(() => {
+    if (!mapReady || !mapRef.current || !selectedPropertyId) return;
+    const prop = properties.find((p) => p.id === selectedPropertyId);
+    if (!prop || prop.lat === null || prop.lng === null) return;
+
+    const currentZoom = mapRef.current.getZoom();
+    mapRef.current.flyTo([prop.lat, prop.lng], Math.max(currentZoom, 13), { duration: 0.6 });
+
+    if (enablePopup && !isAddingMode) {
+      const marker = markersByIdRef.current.get(prop.id);
+      if (marker) {
+        setTimeout(() => marker.openPopup(), 250);
+      }
+    }
+  }, [selectedPropertyId, properties, mapReady, enablePopup, isAddingMode]);
+
+  // Handle explicit reset view button
+  useEffect(() => {
+    if (!mapReady || !mapRef.current || !window.L || resetSignal === 0) return;
+    const pts: [number, number][] = properties
+      .filter((p) => p.lat !== null && p.lng !== null)
+      .map((p) => [p.lat as number, p.lng as number]);
+    if (pts.length > 1) {
+      mapRef.current.fitBounds(window.L.latLngBounds(pts), { padding: [45, 45], maxZoom: 13 });
+    } else if (pts.length === 1) {
+      mapRef.current.setView(pts[0], 13);
+    } else {
+      mapRef.current.setView(BHOPAL_CENTER, 11);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resetSignal]);
 
   // Fallback interactive coordinate grid if CDN unreachable (offline mode)
   if (loadError) {
@@ -257,7 +447,9 @@ export default function MapComponent({
 
     return (
       <div
-        className={`relative w-full ${heightClass} rounded-xl border border-slate-200 bg-gradient-to-br from-slate-100 via-sky-50 to-slate-100 overflow-hidden select-none`}
+        className={`relative w-full ${heightClass} rounded-xl border border-slate-200 bg-gradient-to-br from-slate-100 via-sky-50 to-slate-100 overflow-hidden select-none ${
+          isAddingMode ? "cursor-crosshair" : ""
+        }`}
         onClick={(e) => {
           if (!onMapClick) return;
           const rect = e.currentTarget.getBoundingClientRect();
@@ -277,22 +469,26 @@ export default function MapComponent({
           }}
         />
         <div className="absolute top-3 left-3 bg-white/90 px-3 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-600 shadow-xs">
-          Bhopal Regional Grid (offline mode — OpenStreetMap tiles unavailable)
+          Bhopal Regional Grid (offline mode — map library unavailable)
         </div>
         {mappable.map((p) => {
           const left = Math.max(5, Math.min(95, (((p.lng as number) - minLng) / (maxLng - minLng)) * 100));
           const top = Math.max(8, Math.min(92, ((maxLat - (p.lat as number)) / (maxLat - minLat)) * 100));
           const color = CATEGORY_COLORS[p.category] || "#0f4c81";
+          const isSelected = p.id === selectedPropertyId;
           return (
             <button
               key={p.id}
               type="button"
               onClick={(e) => {
+                if (isAddingMode) return;
                 e.stopPropagation();
                 onMarkerClick?.(p);
               }}
               style={{ left: `${left}%`, top: `${top}%`, backgroundColor: color }}
-              className="absolute -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-full border-2 border-white shadow-md hover:scale-125 transition-transform"
+              className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full border-2 shadow-md hover:scale-125 transition-transform ${
+                isSelected ? "w-6 h-6 border-[#0b192c] z-20" : "w-5 h-5 border-white"
+              }`}
               title={`${p.title} (${formatINRCompact(p.askingPrice)})`}
             />
           );
@@ -311,13 +507,17 @@ export default function MapComponent({
   }
 
   return (
-    <div className={`relative w-full ${heightClass} rounded-xl overflow-hidden border border-slate-200 bg-slate-100`}>
+    <div
+      className={`relative w-full ${heightClass} rounded-xl overflow-hidden border border-slate-200 bg-slate-100 ${
+        isAddingMode ? "map-adding-mode" : ""
+      }`}
+    >
       <div ref={containerRef} className="w-full h-full" />
       {!mapReady && (
         <div className="absolute inset-0 flex items-center justify-center bg-slate-100/90 z-10">
           <div className="flex items-center gap-3 text-sm text-slate-600">
             <div className="w-5 h-5 rounded-full border-2 border-[#0f4c81] border-t-transparent animate-spin" />
-            <span>Loading Bhopal OpenStreetMap...</span>
+            <span>Loading Bhopal Interactive Map...</span>
           </div>
         </div>
       )}

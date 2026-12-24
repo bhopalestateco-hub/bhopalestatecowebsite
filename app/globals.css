@@ -62,9 +62,25 @@
   background: #e2e8f0;
 }
 
+.leaflet-container img.leaflet-tile {
+  max-width: none !important;
+  max-height: none !important;
+}
+
+.map-adding-mode,
+.map-adding-mode .leaflet-container,
+.map-adding-mode .leaflet-grab,
+.map-adding-mode .leaflet-interactive {
+  cursor: crosshair !important;
+}
+
 .leaflet-popup-content-wrapper {
   border-radius: 0.75rem !important;
   box-shadow: 0 12px 30px rgba(15, 23, 42, 0.16) !important;
+}
+
+.leaflet-popup-content {
+  margin: 12px 14px !important;
 }
 
 /* Presentation fade animation */
